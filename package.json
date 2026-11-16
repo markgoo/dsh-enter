@@ -1,0 +1,48 @@
+{
+  "name": "dsh-enter",
+  "version": "0.1.0",
+  "description": "为 DeepSeek Harness Web UI 提供一键登录入口（/__enter）、可选的内网反向代理，以及标题/品牌标签。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "docs",
+    "scripts"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "remote-access",
+    "lan"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/markgoo/dsh-enter.git"
+  },
+  "homepage": "https://github.com/markgoo/dsh-enter#readme",
+  "bugs": {
+    "url": "https://github.com/markgoo/dsh-enter/issues"
+  }
+}

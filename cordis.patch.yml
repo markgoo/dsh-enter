@@ -1,0 +1,19 @@
+# dsh-enter bundle
+#
+# ⚠️ 口令不要写在这里。
+# 插件优先读 %DSH_HOME%\dsh-enter.json（或 ~/.dsh/dsh-enter.json），
+# 那里的值会覆盖本文件。所以重装/更新/整目录复制插件都不会冲掉你的口令。
+#
+# 正确做法：在服务器上跑 setup.ps1，它会写那个 JSON。
+#   只启用一键登录：        .\setup.ps1
+#   同时启用内网转发：      .\setup.ps1 -LanProxy 192.168.123.182:8099
+#
+# 本文件里的 secret / lanProxy 只是兜底：外部 JSON 不存在时才用。
+# 留空即可。
+- insert:
+    - id: dsh-enter
+      name: dsh-enter
+      config:
+        secret: ""
+        path: /__enter
+        lanProxy: ""
