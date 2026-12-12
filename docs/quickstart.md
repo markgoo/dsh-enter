@@ -73,4 +73,5 @@ curl.exe -sS -o NUL -w "%{http_code}\n" "<setup.ps1 打印的地址>"
 | `403` | 用了主机名访问 | 必须用 IP |
 | 连接被拒 | 代理没起 | 启动日志里找 `lanProxy 监听` 或 `局域网访问 →` |
 | 页面能开但一直「重新连接中」 | 升级请求的 `Origin` 没改写 | 用新版 `index.js` |
+| 页面能开，但 `POST /api/*`、WebSocket 全 403 | 客户端用的 authority 与 `lanProxy` 配置值不一致，旧版只按配置值改写 Origin | 升级插件；并用强刷（Ctrl+Shift+R）排除缓存里的旧客户端 |
 | iOS 上弹出下载 | 3xx 被直接透传了 | 用新版 `index.js`（要走 200 中转页） |

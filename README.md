@@ -92,6 +92,9 @@ dsh plugin --profile web add file:<本仓库路径>
    实测直接透传 303 时 iOS Safari 会把响应当文件下载。本插件走同样做法。
 2. **升级（WebSocket）请求必须同时改写 `Host` 和 `Origin`。** 只改 `Host` 会被围栏拒成 403，
    表现是页面能开但一直「重新连接中」。
+   而且改写的**基准必须是「本次请求自己的 Host」**，不能只比配置里的 `publicAuthority` ——
+   客户端用主机名、不带端口、或反代后的别名访问时会漏改 Origin，
+   结果是页面能开但所有 `POST /api/*` 与 WebSocket 一律 403。`publicAuthority` 只作兜底。
 3. **`lanProxy` 不要和启动器的局域网代理同时开。** 两者会抢同一个端口。
 
 ## 已知限制

@@ -190,17 +190,32 @@ function bouncePage(target) {
 }
 
 /**
- * 在 listenHost:listenPort 上转发到 127.0.0.1:targetPort。
- * 入口把 Host 改写成回环，出口把 Location 改回 publicAuthority。
+ * 在 listenHost:listenPort 上转发到 127.0.0.1:<targetPort>。
+ *
+ * 改写基准是「本次请求自己的 Host」，不是配置里的 publicAuthority：
+ * 客户端可能用主机名、不带端口、或反代后的别名访问，只认配置值会漏改 Origin，
+ * 被 DSH 的 Host/Origin 围栏判成跨站 —— 页面能开，但所有 POST /api/* 和
+ * WebSocket 一律 403。publicAuthority 只作为「请求没有 Host 头」时的兜底。
+ *
+ * @param targetPort 端口，或返回端口的函数（DSH 的真实监听端口在插件启动时未必已确定）
  */
 export function createLanProxy({ listenHost, listenPort, targetPort, publicAuthority, log = () => {} }) {
-  const upstreamAuthority = `${LOOPBACK}:${targetPort}`
+  const resolveTargetPort = typeof targetPort === 'function' ? targetPort : () => targetPort
+  const fallbackAuthority = String(publicAuthority).toLowerCase()
 
-  const rewriteSameOriginHeader = (value) => {
+  /** 客户端这次用的 authority：请求自己的 Host 优先。 */
+  const requestAuthority = (req) => {
+    const host = req.headers.host
+    return typeof host === 'string' && host !== '' ? host.toLowerCase() : fallbackAuthority
+  }
+
+  /** 同源头（Origin / Referer）改写成回环；比对本请求 authority，并保留配置值兜底。 */
+  const rewriteSameOriginHeader = (value, authority, upstreamAuthority) => {
     if (typeof value !== 'string' || value === '') return value
     try {
       const url = new URL(value)
-      if (url.host === publicAuthority) {
+      const host = url.host.toLowerCase()
+      if (host === authority || host === fallbackAuthority) {
         url.host = upstreamAuthority
         return url.href
       }
@@ -210,11 +225,11 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
     return value
   }
 
-  /** 把上游的 Location（绝对或相对）解析成对外地址。 */
-  const publicLocation = (rawLocation, requestUrl) => {
+  /** 把上游的 Location 解析成客户端当前正在用的那个 authority。 */
+  const publicLocation = (rawLocation, requestUrl, authority, upstreamAuthority) => {
     try {
       const absolute = new URL(rawLocation, `http://${upstreamAuthority}${requestUrl ?? '/'}`)
-      absolute.host = publicAuthority
+      absolute.host = authority
       return absolute.href
     } catch {
       return rawLocation
@@ -222,10 +237,13 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
   }
 
   const server = http.createServer((req, res) => {
+    const targetPort = resolveTargetPort()
+    const upstreamAuthority = `${LOOPBACK}:${targetPort}`
+    const authority = requestAuthority(req)
     const headers = { ...req.headers }
     headers.host = upstreamAuthority
     for (const key of ['origin', 'referer']) {
-      if (headers[key] !== undefined) headers[key] = rewriteSameOriginHeader(headers[key])
+      if (headers[key] !== undefined) headers[key] = rewriteSameOriginHeader(headers[key], authority, upstreamAuthority)
     }
     if (req.socket.remoteAddress !== undefined) headers['x-forwarded-for'] = req.socket.remoteAddress
 
@@ -235,10 +253,19 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
         const status = upstreamRes.statusCode ?? 502
         const rawLocation = upstreamRes.headers.location
 
+        // 403 诊断：围栏拒绝时把「客户端发来的」和「我们转发出去的」两端都记下来，
+        // 否则这类失败在日志里只表现为一个 403，无法定位是谁的 authority 不一致。
+        if (status === 403) {
+          log('上游 403：'
+            + `客户端 Host=${req.headers.host ?? '(无)'} Origin=${req.headers.origin ?? '(无)'} `
+            + `sec-fetch-site=${req.headers['sec-fetch-site'] ?? '(无)'}`
+            + ` → 转发 Host=${upstreamAuthority} Origin=${headers.origin ?? '(无)'}`)
+        }
+
         // 3xx 带 Location：不透传，改成 200 + 中转页（对齐 DSH-X lan-proxy 的行为，
         // 后者在 iOS 上验证可用；直接透传 303 时 iOS 会把响应当文件下载）。
         if (rawLocation !== undefined && status >= 300 && status < 400) {
-          const target = publicLocation(rawLocation, req.url)
+          const target = publicLocation(rawLocation, req.url, authority, upstreamAuthority)
           const headers = { ...upstreamRes.headers }
           delete headers.location
           delete headers['content-length']
@@ -265,17 +292,19 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
     req.pipe(upstream)
   })
 
-  // WebSocket 等升级请求：逐字节转发，把 Host 换成回环，同源的 Origin/Referer 也一起换。
-  // 只换 Host 不换 Origin 会被 DSH 的围栏拒成 403（Origin 必须与 Host 同源），
-  // 表现就是页面能开但一直「重新连接中」。
+  // WebSocket 等升级请求：逐字节转发，Host 和同源 Origin/Referer 一起改写。
+  // 只改 Host 会让 Origin 对不上而被围栏拒成 403，表现是页面能开但一直「重新连接中」。
   server.on('upgrade', (req, socket, head) => {
+    const targetPort = resolveTargetPort()
+    const upstreamAuthority = `${LOOPBACK}:${targetPort}`
+    const authority = requestAuthority(req)
     const lines = [`${req.method} ${req.url} HTTP/1.1`]
     for (let index = 0; index < req.rawHeaders.length; index += 2) {
       const headerName = req.rawHeaders[index]
       const lowerName = headerName?.toLowerCase()
       let headerValue = req.rawHeaders[index + 1]
       if (lowerName === 'host') headerValue = upstreamAuthority
-      else if (lowerName === 'origin' || lowerName === 'referer') headerValue = rewriteSameOriginHeader(headerValue)
+      else if (lowerName === 'origin' || lowerName === 'referer') headerValue = rewriteSameOriginHeader(headerValue, authority, upstreamAuthority)
       lines.push(`${headerName}: ${headerValue}`)
     }
     const payload = Buffer.concat([
@@ -294,7 +323,7 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
   server.on('clientError', (_error, socket) => socket.destroy())
 
   server.listen(listenPort, listenHost, () => {
-    log(`lanProxy 监听 http://${listenHost}:${listenPort}  ->  http://${upstreamAuthority}`)
+    log(`lanProxy 监听 http://${listenHost}:${listenPort}  ->  http://${LOOPBACK}:${resolveTargetPort()}`)
   })
   server.on('error', (error) => {
     log(`lanProxy 启动失败（${listenHost}:${listenPort}）：${error.code ?? error.message}`)
@@ -385,7 +414,9 @@ export function apply(ctx, config) {
       const proxy = createLanProxy({
         listenHost: lanProxy.host,
         listenPort: lanProxy.port,
-        targetPort: lanProxy.port,
+        // DSH 的真实监听端口可能与本插件的监听端口不同（例如启动器自动选端口），
+        // 所以按请求实时取；取不到才回落到 lanProxy 的端口。
+        targetPort: () => ctx.webServer.port ?? lanProxy.port,
         publicAuthority: `${lanProxy.host}:${lanProxy.port}`,
         log,
       })

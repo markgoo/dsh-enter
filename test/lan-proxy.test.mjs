@@ -1,6 +1,5 @@
 /**
- * lanProxy 的测试。用本地假上游代替真实 DSH，
- * 不依赖任何运行中的服务。
+ * lanProxy 的测试。用本地假上游代替真实 DSH，不依赖任何运行中的服务。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -18,11 +17,11 @@ async function freePort() {
   return port
 }
 
-/** 假上游：记录收到的头，并按路径给出不同响应。 */
+/** 假上游：记录收到的头，按路径给不同响应。 */
 async function startUpstream() {
   const seen = []
   const server = http.createServer((req, res) => {
-    seen.push({ url: req.url, headers: { ...req.headers } })
+    seen.push({ url: req.url, headers: { ...req.headers }, upgrade: false })
     if (req.url.startsWith('/redirect')) {
       res.writeHead(303, {
         location: './',
@@ -30,6 +29,11 @@ async function startUpstream() {
         'cache-control': 'no-store',
       })
       res.end()
+      return
+    }
+    if (req.url.startsWith('/forbidden')) {
+      res.writeHead(403, { 'content-type': 'text/plain' })
+      res.end('forbidden')
       return
     }
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
@@ -44,23 +48,37 @@ async function startUpstream() {
   return { server, seen, port: server.address().port }
 }
 
-async function startProxy(upstreamPort) {
-  const port = await freePort()
+async function startProxy(upstreamPort, extra = {}) {
+  const port = extra.listenPort ?? await freePort()
   const proxy = createLanProxy({
     listenHost: '127.0.0.1',
     listenPort: port,
-    targetPort: upstreamPort,
+    targetPort: extra.targetPort ?? upstreamPort,
     publicAuthority: `127.0.0.1:${port}`,
-    log: () => {},
+    log: extra.log ?? (() => {}),
   })
   await new Promise((resolve) => proxy.server.once('listening', resolve))
-  return { proxy, port }
+  return { proxy, port, publicAuthority: `127.0.0.1:${port}` }
 }
 
-function rawUpgrade(port, headers) {
+/** 用 http.request，便于伪造 Host（fetch 不允许改 Host）。 */
+function request(port, pathname, headers = {}, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: pathname, method, headers }, (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { body += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+function rawUpgrade(port, extraHeaders) {
   return new Promise((resolve) => {
     const socket = net.connect(port, '127.0.0.1', () => {
-      socket.write(`GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n${headers}\r\n`)
+      socket.write('GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' + extraHeaders + '\r\n')
     })
     let buffer = ''
     const timer = setTimeout(() => { socket.destroy(); resolve('timeout') }, 4000)
@@ -80,9 +98,9 @@ test('入口把 Host 改写成回环', async () => {
   const upstream = await startUpstream()
   const { proxy, port } = await startProxy(upstream.port)
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/probe`)
+    const response = await request(port, '/probe', { host: `127.0.0.1:${port}` })
     assert.equal(response.status, 200)
-    assert.equal(await response.text(), 'upstream-ok')
+    assert.equal(response.body, 'upstream-ok')
     assert.equal(upstream.seen[0].headers.host, `127.0.0.1:${upstream.port}`)
   } finally {
     await proxy.close()
@@ -90,20 +108,21 @@ test('入口把 Host 改写成回环', async () => {
   }
 })
 
-test('同源的 Origin / Referer 一起改写，跨源的不动', async () => {
+test('Origin / Referer 按配置 authority 改写，跨源原样转发', async () => {
   const upstream = await startUpstream()
-  const { proxy, port } = await startProxy(upstream.port)
-  const publicAuthority = `127.0.0.1:${port}`
+  const { proxy, port, publicAuthority } = await startProxy(upstream.port)
   const upstreamAuthority = `127.0.0.1:${upstream.port}`
   try {
-    await fetch(`http://127.0.0.1:${port}/a`, {
-      headers: { origin: `http://${publicAuthority}`, referer: `http://${publicAuthority}/page` },
+    await request(port, '/a', {
+      host: publicAuthority,
+      origin: `http://${publicAuthority}`,
+      referer: `http://${publicAuthority}/page`,
     })
-    // 围栏比较的是 .host，规范化产生的尾斜杠不影响判定
+    // 围栏比较 .host，规范化产生的尾斜杠不影响判定
     assert.equal(new URL(upstream.seen[0].headers.origin).host, upstreamAuthority)
     assert.equal(new URL(upstream.seen[0].headers.referer).host, upstreamAuthority)
 
-    await fetch(`http://127.0.0.1:${port}/b`, { headers: { origin: 'http://evil.example' } })
+    await request(port, '/b', { host: publicAuthority, origin: 'http://evil.example' })
     assert.equal(upstream.seen[1].headers.origin, 'http://evil.example', '跨源 Origin 原样转发')
   } finally {
     await proxy.close()
@@ -111,41 +130,107 @@ test('同源的 Origin / Referer 一起改写，跨源的不动', async () => {
   }
 })
 
-test('3xx 换成 200 中转页：目标改写、保留 set-cookie、不泄漏 Location', async () => {
+test('用别名 authority 访问时也改写 Origin（缺陷回归）', async () => {
   const upstream = await startUpstream()
   const { proxy, port } = await startProxy(upstream.port)
-  const publicAuthority = `127.0.0.1:${port}`
+  const upstreamAuthority = `127.0.0.1:${upstream.port}`
+  const alias = 'aisrv:8099'
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/redirect`, { redirect: 'manual' })
-    assert.equal(response.status, 200, '不透传 303')
-    assert.equal(response.headers.get('location'), null, '不保留 Location')
-    assert.match(response.headers.get('content-type') ?? '', /text\/html/)
-    assert.ok((response.headers.getSetCookie?.() ?? []).some((c) => c.startsWith('dsh-auth-')), 'set-cookie 要保留')
-
-    const body = await response.text()
-    const target = body.match(/location\.replace\("([^"]+)"\)/)?.[1]
-    assert.ok(target, '中转页要带跳转目标')
-    assert.ok(target.startsWith(`http://${publicAuthority}/`), `目标要对应用对外地址，实际 ${target}`)
+    await request(port, '/api/x', { host: alias, origin: `http://${alias}` })
+    assert.equal(upstream.seen[0].headers.origin, `http://${upstreamAuthority}/`,
+      '客户端用主机名访问时，Origin 必须跟着改，否则围栏判跨站 → 403')
+    assert.equal(upstream.seen[0].headers.host, upstreamAuthority)
   } finally {
     await proxy.close()
     upstream.server.close()
   }
 })
 
-test('升级请求同时改写 Host 和 Origin', async () => {
+test('客户端不带端口访问时也改写 Origin', async () => {
   const upstream = await startUpstream()
   const { proxy, port } = await startProxy(upstream.port)
+  const upstreamAuthority = `127.0.0.1:${upstream.port}`
+  const bare = '192.168.1.10'
   try {
-    const status = await rawUpgrade(port, `Origin: http://127.0.0.1:${port}\r\n`)
+    await request(port, '/api/x', { host: bare, origin: `http://${bare}` })
+    assert.equal(new URL(upstream.seen[0].headers.origin).host, upstreamAuthority)
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('3xx 换成 200 中转页：目标用客户端自己的 authority，保留 set-cookie', async () => {
+  const upstream = await startUpstream()
+  const { proxy, port, publicAuthority } = await startProxy(upstream.port)
+  const alias = 'aisrv:8099'
+  try {
+    const response = await request(port, '/redirect', { host: alias })
+    assert.equal(response.status, 200, '不透传 303')
+    assert.equal(response.headers.location, undefined, '不保留 Location')
+    assert.match(response.headers['content-type'] ?? '', /text\/html/)
+    assert.ok((response.headers['set-cookie'] ?? []).some((c) => c.startsWith('dsh-auth-')), 'set-cookie 要保留')
+
+    const target = response.body.match(/location\.replace\("([^"]+)"\)/)?.[1]
+    assert.ok(target, '中转页要带跳转目标')
+    assert.ok(target.startsWith(`http://${alias}/`), `目标要停在客户端用的名字上，实际 ${target}`)
+    assert.ok(!target.includes(publicAuthority), '不应把客户端拽到配置里的另一个地址')
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('targetPort 支持函数：按请求实时解析真实端口', async () => {
+  const upstream = await startUpstream()
+  let resolved = 0
+  const { proxy, port } = await startProxy(upstream.port, {
+    targetPort: () => { resolved += 1; return upstream.port },
+  })
+  try {
+    const response = await request(port, '/probe', { host: `127.0.0.1:${port}` })
+    assert.equal(response.status, 200)
+    assert.ok(resolved >= 1, '应当调用端口解析函数')
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('上游 403 时记录诊断日志', async () => {
+  const upstream = await startUpstream()
+  const lines = []
+  const { proxy, port, publicAuthority } = await startProxy(upstream.port, { log: (line) => lines.push(line) })
+  try {
+    const response = await request(port, '/forbidden', {
+      host: publicAuthority,
+      origin: `http://${publicAuthority}`,
+      'sec-fetch-site': 'same-origin',
+    })
+    assert.equal(response.status, 403)
+    const diagnostic = lines.find((line) => line.includes('上游 403'))
+    assert.ok(diagnostic, `应当记录一条 403 诊断，实际日志：${JSON.stringify(lines)}`)
+    assert.match(diagnostic, /客户端 Host=/)
+    assert.match(diagnostic, /→ 转发 Host=/)
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('升级请求同时改写 Host 和 Origin（别名 authority）', async () => {
+  const upstream = await startUpstream()
+  const { proxy, port } = await startProxy(upstream.port)
+  const upstreamAuthority = `127.0.0.1:${upstream.port}`
+  const alias = 'aisrv:8099'
+  try {
+    const status = await rawUpgrade(port, `Host: ${alias}\r\nOrigin: http://${alias}\r\n`)
     assert.match(status, /^HTTP\/1\.1 101/, `实际：${status}`)
 
     const upgraded = upstream.seen.find((entry) => entry.upgrade)
-    assert.equal(upgraded.headers.host, `127.0.0.1:${upstream.port}`, 'Host 要改写')
-    assert.equal(
-      new URL(upgraded.headers.origin).host,
-      `127.0.0.1:${upstream.port}`,
-      'Origin 要改写（只改 Host 会被围栏拒成 403）',
-    )
+    assert.equal(upgraded.headers.host, upstreamAuthority, 'Host 要改写')
+    assert.equal(new URL(upgraded.headers.origin).host, upstreamAuthority,
+      'Origin 要改写（只改 Host 会被围栏拒成 403）')
   } finally {
     await proxy.close()
     upstream.server.close()
