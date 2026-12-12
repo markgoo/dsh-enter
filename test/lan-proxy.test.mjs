@@ -160,6 +160,52 @@ test('客户端不带端口访问时也改写 Origin', async () => {
   }
 })
 
+test('Origin 不带端口但请求带端口，仍识别为同源（非标准客户端回归）', async () => {
+  // 实测场景：自绘 WebView / 端口映射的客户端发 Origin: http://192.168.1.10
+  // 而实际访问的是 :<port>，按 host:port 全等比对会漏改 → 围栏判跨站 → 403。
+  const upstream = await startUpstream()
+  const { proxy, port } = await startProxy(upstream.port)
+  const upstreamAuthority = `127.0.0.1:${upstream.port}`
+  try {
+    const response = await request(port, '/api/dsws', {
+      host: `192.168.1.10:${port}`,
+      origin: 'http://192.168.1.10',
+    }, 'POST')
+    assert.equal(response.status, 200)
+    assert.equal(new URL(upstream.seen[0].headers.origin).host, upstreamAuthority,
+      '不带端口的同源 Origin 必须被改写，否则所有 POST 都会 403')
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('别的 hostname 的 Origin 不改写（安全性不放宽）', async () => {
+  const upstream = await startUpstream()
+  const { proxy, port } = await startProxy(upstream.port)
+  try {
+    await request(port, '/api/x', { host: `192.168.1.10:${port}`, origin: 'http://rebind.evil.example' })
+    assert.equal(upstream.seen[0].headers.origin, 'http://rebind.evil.example',
+      '跨 hostname 必须原样透传，交给上游围栏拒绝')
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
+test('同 hostname 但陌生端口的 Origin 不改写', async () => {
+  const upstream = await startUpstream()
+  const { proxy, port } = await startProxy(upstream.port)
+  try {
+    await request(port, '/api/x', { host: `192.168.1.10:${port}`, origin: 'http://192.168.1.10:8080' })
+    assert.equal(upstream.seen[0].headers.origin, 'http://192.168.1.10:8080',
+      '只接受「无端口 / 本代理端口 / 请求端口」，别的端口不认')
+  } finally {
+    await proxy.close()
+    upstream.server.close()
+  }
+})
+
 test('3xx 换成 200 中转页：目标用客户端自己的 authority，保留 set-cookie', async () => {
   const upstream = await startUpstream()
   const { proxy, port, publicAuthority } = await startProxy(upstream.port)
@@ -210,6 +256,7 @@ test('上游 403 时记录诊断日志', async () => {
     assert.equal(response.status, 403)
     const diagnostic = lines.find((line) => line.includes('上游 403'))
     assert.ok(diagnostic, `应当记录一条 403 诊断，实际日志：${JSON.stringify(lines)}`)
+    assert.match(diagnostic, /GET \/forbidden/, '诊断要带方法和路径')
     assert.match(diagnostic, /客户端 Host=/)
     assert.match(diagnostic, /→ 转发 Host=/)
   } finally {

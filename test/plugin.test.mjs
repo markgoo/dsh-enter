@@ -171,3 +171,24 @@ test('label 为空时不注册 index 变换器', async () => {
     assert.equal(taps.length, 0)
   })
 })
+
+test('ctx.logger 缺失时日志仍写到 console（否则诊断永远看不见）', () => {
+  const dir = tempHome()
+  fs.writeFileSync(path.join(dir, 'dsh-enter.json'), JSON.stringify({ secret: 'abc' }))
+
+  const captured = []
+  const original = console.warn
+  console.warn = (message) => { captured.push(String(message)) }
+  try {
+    withHome(dir, () => {
+      const { ctx } = stubContext()
+      delete ctx.logger
+      apply(ctx, {})
+    })
+  } finally {
+    console.warn = original
+  }
+
+  assert.ok(captured.length > 0, '应当回落到 console.warn')
+  assert.ok(captured.every((line) => line.startsWith('dsh-enter')), `统一前缀，实际：${JSON.stringify(captured)}`)
+})

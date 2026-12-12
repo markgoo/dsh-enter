@@ -209,13 +209,46 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
     return typeof host === 'string' && host !== '' ? host.toLowerCase() : fallbackAuthority
   }
 
-  /** 同源头（Origin / Referer）改写成回环；比对本请求 authority，并保留配置值兜底。 */
+  /** 把 authority 拆成 hostname / port；解析不了就给空值。 */
+  const splitAuthority = (authority) => {
+    try {
+      const url = new URL(`http://${authority}`)
+      return { hostname: url.hostname.toLowerCase(), port: url.port }
+    } catch {
+      return { hostname: '', port: '' }
+    }
+  }
+
+  /**
+   * 判断一个 Origin/Referer 的 authority 是否属于「本机」。
+   *
+   * 不能按 host:port 全等比较：有些客户端（自绘 WebView、端口映射、反代）
+   * 发来的 Origin 不带端口（`http://192.168.1.10`），而它实际访问的是 `:8099`。
+   * 全等比对认不出来 → 不改写 → 围栏判跨站 → 所有 POST / WebSocket 403。
+   *
+   * 规则：hostname 必须匹配，且端口为空、等于本代理端口、或等于请求/配置里的端口。
+   * 别的 hostname（含 DNS rebinding 域名）依然不匹配，原样透传后仍被围栏拒绝，
+   * 安全性不放宽。
+   */
+  const isOwnAuthority = (candidate, authority, listenPort) => {
+    const expected = [splitAuthority(authority), splitAuthority(fallbackAuthority)]
+      .filter((entry) => entry.hostname !== '')
+    if (expected.length === 0) return false
+    if (!expected.some((entry) => entry.hostname === candidate.hostname)) return false
+    const allowedPorts = new Set(['', String(listenPort)])
+    for (const entry of expected) {
+      if (entry.port !== '') allowedPorts.add(entry.port)
+    }
+    return allowedPorts.has(candidate.port)
+  }
+
+  /** 同源头（Origin / Referer）改写成回环；基准是本请求 authority，配置值兜底。 */
   const rewriteSameOriginHeader = (value, authority, upstreamAuthority) => {
     if (typeof value !== 'string' || value === '') return value
     try {
       const url = new URL(value)
-      const host = url.host.toLowerCase()
-      if (host === authority || host === fallbackAuthority) {
+      const candidate = { hostname: url.hostname.toLowerCase(), port: url.port }
+      if (isOwnAuthority(candidate, authority, listenPort)) {
         url.host = upstreamAuthority
         return url.href
       }
@@ -256,7 +289,7 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
         // 403 诊断：围栏拒绝时把「客户端发来的」和「我们转发出去的」两端都记下来，
         // 否则这类失败在日志里只表现为一个 403，无法定位是谁的 authority 不一致。
         if (status === 403) {
-          log('上游 403：'
+          log(`上游 403：${req.method} ${req.url} `
             + `客户端 Host=${req.headers.host ?? '(无)'} Origin=${req.headers.origin ?? '(无)'} `
             + `sec-fetch-site=${req.headers['sec-fetch-site'] ?? '(无)'}`
             + ` → 转发 Host=${upstreamAuthority} Origin=${headers.origin ?? '(无)'}`)
@@ -326,7 +359,12 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
     log(`lanProxy 监听 http://${listenHost}:${listenPort}  ->  http://${LOOPBACK}:${resolveTargetPort()}`)
   })
   server.on('error', (error) => {
-    log(`lanProxy 启动失败（${listenHost}:${listenPort}）：${error.code ?? error.message}`)
+    if (error?.code === 'EADDRINUSE') {
+      log(`lanProxy 启动失败（${listenHost}:${listenPort}）：端口已被占用。`
+        + '启动器（如 DSH-X）自带的局域网代理会占同一个端口，两者只能留一个 —— 把 lanProxy 留空即可。')
+      return
+    }
+    log(`lanProxy 启动失败（${listenHost}:${listenPort}）：${error?.code ?? error?.message ?? error}`)
   })
 
   return {
@@ -339,7 +377,14 @@ export function createLanProxy({ listenHost, listenPort, targetPort, publicAutho
 }
 
 export function apply(ctx, config) {
-  const log = (message) => ctx.logger?.info?.(message)
+  // ctx.logger 在部分部署里不存在（例如 DSH-X 起的实例），只走它会让所有诊断静默丢失。
+  // 所以同时写 stderr：启动器会把子进程输出收进 manager.log。
+  const log = (message) => {
+    const text = typeof message === 'string' ? message : String(message)
+    const line = text.startsWith('dsh-enter') ? text : `dsh-enter: ${text}`
+    try { ctx.logger?.info?.(line) } catch { /* 日志服务异常不能影响插件 */ }
+    try { console.warn(line) } catch { /* 同上 */ }
+  }
   const resolved = resolveConfig(config, log)
   const secret = resolved.secret
   const routePath = typeof config?.path === 'string' && config.path.startsWith('/') && !config.path.endsWith('/')
