@@ -1,6 +1,6 @@
 {
   "name": "dsh-enter",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "为 DeepSeek Harness Web UI 提供一键登录入口（/__enter）、可选的内网反向代理，以及标题/品牌标签。",
   "type": "module",
   "main": "index.js",
